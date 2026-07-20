@@ -11,6 +11,7 @@ const PDFExporter = {
   contentWidth: 0,
   yPosition: 0,
   platform: 'Claude', // Default platform name
+  bodyFont: 'helvetica', // Body text font; swapped to 'NotoSans' when the Unicode font loads
 
   // Map original emoji codepoints to PUA codepoints used in our subset font.
   // jsPDF can't handle codepoints above U+FFFF, so the font remaps all emojis
@@ -179,81 +180,116 @@ const PDFExporter = {
   normalizeText(text) {
     if (!text) return text;
 
-    // jsPDF's default fonts have limited Unicode support
-    // Characters outside basic Latin can cause spacing bugs where each char gets separated
+    // The embedded Unicode font (bodyFont) covers Latin, Latin-Extended,
+    // Cyrillic, Greek, Vietnamese and common punctuation/symbols, so we NO
+    // LONGER ASCII-fy curly quotes, dashes, arrows or math symbols — that
+    // altered users' content. We only:
+    //   1. turn keycap emoji sequences into "1." style (no glyph for those),
+    //   2. remove genuinely invisible/zero-width/formatting characters,
+    //   3. remap supported emoji to their PUA slots in the emoji font,
+    //   4. drop characters the fonts cannot render (last-resort).
 
     let result = text
-      // Convert keycap emoji sequences (1️⃣ 2️⃣ etc.) to "1." "2." before stripping
+      // Keycap emoji sequences (1-keycap etc.) -> "1." before stripping selectors
       .replace(/([\d#*])\uFE0F?\u20E3/g, '$1.')
-      // Fix common quote variants
-      .replace(/[""]/g, '"')
-      .replace(/['']/g, "'")
-      .replace(/[…]/g, '...')
-      .replace(/[–—]/g, '-')
-      // Fix arrows that cause issues
-      .replace(/→/g, '->')
-      .replace(/←/g, '<-')
-      .replace(/↔/g, '<->')
-      .replace(/⇒/g, '=>')
-      .replace(/⇐/g, '<=')
-      // Fix other common symbols
-      .replace(/•/g, '*')
-      .replace(/·/g, '.')
-      .replace(/×/g, 'x')
-      .replace(/÷/g, '/')
-      .replace(/≠/g, '!=')
-      .replace(/≤/g, '<=')
-      .replace(/≥/g, '>=')
-      .replace(/≈/g, '~=')
-      .replace(/±/g, '+/-')
-      .replace(/∞/g, 'inf')
-      // Remove zero-width characters (these are often the culprit!)
-      .replace(/[\u200B-\u200F]/g, '')  // Zero-width spaces and direction marks
-      .replace(/[\u2028-\u202F]/g, ' ') // Line/paragraph separators, narrow spaces
-      .replace(/[\uFEFF]/g, '')         // BOM
-      // Remove other invisible formatting characters
+      // Zero-width chars + LTR/RTL direction marks (the real spacing culprits)
+      .replace(/[\u200B-\u200F]/g, '')
+      // Line/paragraph separators + narrow/word-joiner spaces -> normal space
+      .replace(/[\u2028-\u202F]/g, ' ')
+      .replace(/\uFEFF/g, '')            // BOM / zero-width no-break space
+      // Soft hyphen + word joiner + invisible math operators
       .replace(/[\u00AD\u2060\u2061\u2062\u2063\u2064]/g, '')
-      // Remove variation selectors (can cause rendering issues)
+      // Variation selectors (emoji/text presentation) - no glyphs of their own
       .replace(/[\uFE00-\uFE0F]/g, '')
-      // Remove combining marks that might cause issues
-      .replace(/[\u0300-\u036F]/g, '')
-      // Remove combining enclosing keycap (leftover from keycap sequences)
+      // Leftover combining enclosing keycap
       .replace(/\u20E3/g, '')
-      // General punctuation block (various special spaces)
+      // Fancy spaces at the start of General Punctuation -> normal space
       .replace(/[\u2000-\u200A]/g, ' ')
-      // Remove word joiners and other invisible chars
-      .replace(/[\u2060-\u206F]/g, '')
-      // BMP emoji (misc symbols, dingbats, arrows, etc.): replace supported with PUA
-      .replace(/[\u231A-\u27BF\u2934-\u2935\u2B05-\u2B55]/g, char => {
+      // Word joiners / invisible format chars in General Punctuation
+      .replace(/[\u2066-\u206F]/g, '')
+      // BMP emoji (misc symbols, dingbats, arrows): remap supported ones to PUA.
+      // If the emoji font lacks it, leave the char in place - the text font may
+      // still render a monochrome glyph (e.g. checkmark, star); else the final
+      // filter drops it.
+      .replace(/[\u2190-\u21FF\u2300-\u27BF\u2934\u2935\u2B05-\u2B55]/g, char => {
         const pua = this.getEmojiPUA(char);
-        return pua || '';
+        return pua || char;
       })
-      // Supplementary plane emojis: replace supported ones with PUA, strip others
-      .replace(/[\u{1F300}-\u{1F9FF}]/gu, char => {
+      // Supplementary-plane emoji: remap supported to PUA, strip the rest
+      // (the text font has no supplementary-plane glyphs).
+      .replace(/[\u{1F300}-\u{1FAFF}]/gu, char => {
         const pua = this.getEmojiPUA(char);
         return pua || '';
       });
 
-    // Final cleanup: ensure only printable ASCII, extended Latin, and PUA emoji
-    // Use Array.from to correctly iterate over multi-byte characters
+    // Final filter: keep characters the embedded fonts can actually render.
     result = Array.from(result).map(char => {
       const code = char.codePointAt(0);
-      // Allow: printable ASCII (32-126), newlines/tabs, and extended Latin (160-255)
-      if ((code >= 32 && code <= 126) || code === 10 || code === 13 || code === 9 || (code >= 160 && code <= 255)) {
-        return char;
-      }
-      // Allow PUA emoji characters (already remapped)
-      if (this.isPUAEmoji(char)) {
-        return char;
-      }
-      // Replace other chars with space or empty based on category
-      return code < 32 ? '' : ' ';
+      if (code === 9 || code === 10 || code === 13) return char; // tab/newlines
+      if (this.isPUAEmoji(char)) return char;                    // remapped emoji
+      if (this.isCoveredChar(code)) return char;                 // text-font coverage
+      return code < 32 ? '' : ' ';                               // drop/replace rest
     }).join('');
 
-    // Clean up multiple spaces
-    result = result.replace(/  +/g, ' ');
+    // Collapse runs of spaces (not newlines)
+    result = result.replace(/ {2,}/g, ' ');
 
     return result;
+  },
+
+  /**
+   * Returns true if `code` is in a Unicode block the embedded text font covers.
+   * Ranges mirror scripts/build-text-font.py UNICODE_RANGES. When the text font
+   * failed to load (bodyFont === 'helvetica'), fall back to Latin-1 only, since
+   * helvetica cannot render beyond that.
+   * @param {number} code
+   * @returns {boolean}
+   */
+  isCoveredChar(code) {
+    if (this.bodyFont !== 'NotoSans') {
+      // Helvetica fallback: ASCII + Latin-1 only.
+      return (code >= 32 && code <= 126) || (code >= 160 && code <= 255);
+    }
+    return (
+      (code >= 0x0020 && code <= 0x007E) || // Basic Latin
+      (code >= 0x00A0 && code <= 0x024F) || // Latin-1, Latin Ext-A/B
+      (code >= 0x0250 && code <= 0x02FF) || // IPA + modifiers
+      (code >= 0x0300 && code <= 0x036F) || // Combining diacriticals
+      (code >= 0x0370 && code <= 0x03FF) || // Greek
+      (code >= 0x0400 && code <= 0x052F) || // Cyrillic (+ supplement)
+      (code >= 0x1E00 && code <= 0x1EFF) || // Latin Extended Additional (Vietnamese)
+      (code >= 0x2000 && code <= 0x206F) || // General Punctuation
+      (code >= 0x20A0 && code <= 0x20BF) || // Currency
+      (code >= 0x2100 && code <= 0x214F) || // Letterlike
+      (code >= 0x2190 && code <= 0x21FF) || // Arrows
+      (code >= 0x2200 && code <= 0x22FF) || // Math Operators
+      (code >= 0x2500 && code <= 0x257F) || // Box Drawing
+      (code >= 0x25A0 && code <= 0x25FF)    // Geometric Shapes
+    );
+  },
+
+  /**
+   * Code-safe normalization: preserves ALL spacing (indentation) and does NO
+   * symbol substitution. Only converts tabs to spaces and drops characters the
+   * code font (courier, Latin-1) cannot render. Keeps the code faithful.
+   * @param {string} line
+   * @returns {string}
+   */
+  normalizeCodeText(line) {
+    // Expand tabs to 4 spaces so indentation is visible and consistent.
+    line = line.replace(/\t/g, '    ');
+    // Remove zero-width / BOM / variation selectors that can break spacing.
+    line = line
+      .replace(/[​-‏﻿⁠-⁤]/g, '')
+      .replace(/[︀-️]/g, '');
+    // Courier is Latin-1; drop anything it cannot draw (keep printable ASCII +
+    // Latin-1). Non-breaking space -> normal space.
+    return Array.from(line).map(ch => {
+      const c = ch.codePointAt(0);
+      if (c === 0xA0) return ' ';
+      if ((c >= 32 && c <= 126) || (c >= 160 && c <= 255)) return ch;
+      return c < 32 ? '' : ' ';
+    }).join('');
   },
 
   /**
@@ -293,6 +329,9 @@ const PDFExporter = {
     if (!window.EMOJI_FONT_BASE64) {
       await loadScript('lib/emoji-font.js');
     }
+    if (!window.TEXT_FONT_REGULAR_BASE64) {
+      await loadScript('lib/text-font.js');
+    }
     if (!window.MathJax) {
       // Configure MathJax before loading
       window.MathJax = {
@@ -319,6 +358,33 @@ const PDFExporter = {
     this.contentWidth = this.pageWidth - 2 * this.margin;
     this.yPosition = this.margin;
 
+    // Register Unicode text font (regular + bold) if available. This lets us
+    // render diacritics (Polish, Czech, Turkish, Vietnamese), Cyrillic and
+    // Greek that jsPDF's built-in Latin-1 Helvetica cannot. Falls back to
+    // helvetica if unavailable.
+    this.bodyFont = 'helvetica';
+    if (window.TEXT_FONT_REGULAR_BASE64) {
+      try {
+        this.doc.addFileToVFS('NotoSans-Regular.ttf', window.TEXT_FONT_REGULAR_BASE64);
+        this.doc.addFont('NotoSans-Regular.ttf', 'NotoSans', 'normal');
+        if (window.TEXT_FONT_BOLD_BASE64) {
+          this.doc.addFileToVFS('NotoSans-Bold.ttf', window.TEXT_FONT_BOLD_BASE64);
+          this.doc.addFont('NotoSans-Bold.ttf', 'NotoSans', 'bold');
+        } else {
+          // No bold weight — alias bold to regular so setFont('NotoSans','bold') works.
+          this.doc.addFont('NotoSans-Regular.ttf', 'NotoSans', 'bold');
+        }
+        this.doc.setFont('NotoSans', 'normal');
+        this.bodyFont = 'NotoSans';
+        console.log('Unicode text font registered successfully');
+      } catch (e) {
+        console.error('Failed to register text font, falling back to helvetica:', e);
+        this.bodyFont = 'helvetica';
+      }
+    } else {
+      console.log('TEXT_FONT_REGULAR_BASE64 not available; using helvetica');
+    }
+
     // Register emoji font if available
     if (window.EMOJI_FONT_BASE64) {
       try {
@@ -326,7 +392,7 @@ const PDFExporter = {
         this.doc.addFont('NotoEmoji.ttf', 'NotoEmoji', 'normal');
         // Verify font was registered by trying to set it
         this.doc.setFont('NotoEmoji', 'normal');
-        this.doc.setFont('helvetica', 'normal');
+        this.doc.setFont(this.bodyFont, 'normal');
         this.emojiFont = true;
         console.log('Emoji font registered successfully');
       } catch (e) {
@@ -362,14 +428,15 @@ const PDFExporter = {
 
     // Title (normalized for Unicode compatibility)
     doc.setFontSize(16);
-    doc.setFont(undefined, 'bold');
+    doc.setFont(this.bodyFont, 'bold');
     doc.setTextColor(50, 50, 50);
     this.renderWrappedText(this.normalizeText(data.title), margin, contentWidth, 8);
 
-    // Export date
+    // Export date. NotoSans has no italic weight, so use normal (helvetica has
+    // italic, but keeping it normal is consistent across fonts).
     this.yPosition += 3;
     doc.setFontSize(9);
-    doc.setFont(undefined, 'italic');
+    doc.setFont(this.bodyFont, 'normal');
     doc.setTextColor(120, 120, 120);
     doc.text(`Exported: ${new Date(data.exportDate).toLocaleString()}`, margin, this.yPosition);
     this.yPosition += 10;
@@ -424,7 +491,7 @@ const PDFExporter = {
     const { doc, margin, contentWidth, platform } = this;
     const s = this.settings || {};
 
-    doc.setFont(undefined, 'bold');
+    doc.setFont(this.bodyFont, 'bold');
     doc.setFontSize(s.headerFontSize || 11);
 
     // Get header color from settings or use defaults
@@ -438,8 +505,16 @@ const PDFExporter = {
     } else {
       color = this.hexToRgb(s.claudeHeaderColor || '#D97706');
     }
-    doc.setFillColor(color[0], color[1], color[2]);
-    doc.setTextColor(255, 255, 255);
+    // Outline style (print-friendly): white fill, coloured border + text.
+    const outline = (s.boxStyle === 'outline');
+    if (outline) {
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(color[0], color[1], color[2]);
+      doc.setTextColor(color[0], color[1], color[2]);
+    } else {
+      doc.setFillColor(color[0], color[1], color[2]);
+      doc.setTextColor(255, 255, 255);
+    }
 
     // Scale rectangle and text position based on header font size
     const fontSize = s.headerFontSize || 11;
@@ -447,7 +522,8 @@ const PDFExporter = {
     const rectHeight = fontPt + 4;
     const rectTop = this.yPosition - rectHeight / 2;
 
-    doc.roundedRect(margin, rectTop, contentWidth, rectHeight, 2, 2, 'F');
+    doc.setLineWidth(0.4);
+    doc.roundedRect(margin, rectTop, contentWidth, rectHeight, 2, 2, outline ? 'S' : 'F');
 
     // Get display name from settings or use defaults
     const userLabel = s.userDisplayName || 'You';
@@ -473,7 +549,7 @@ const PDFExporter = {
     const s = this.settings || {};
 
     doc.setTextColor(30, 30, 30);
-    doc.setFont(undefined, 'normal');
+    doc.setFont(this.bodyFont, 'normal');
     doc.setFontSize(s.contentFontSize || 10);
 
     // Parse content first (before normalizing) to preserve LaTeX delimiters
@@ -488,10 +564,196 @@ const PDFExporter = {
         this.renderTable(part.content);
       } else if (part.type === 'latex') {
         await this.renderLatexBlock(part);
+      } else if (part.type === 'image') {
+        await this.renderImageBlock(part);
+      } else if (part.type === 'video') {
+        await this.renderVideoBlock(part);
       }
     }
 
     this.yPosition += 8;
+  },
+
+  /**
+   * Fetches an http(s) image and returns a data URL + natural dimensions.
+   * Runs in the popup context which is not subject to page CORS the same way,
+   * but cross-origin hosts without CORS headers may still fail — caller handles
+   * the rejection by showing a text fallback.
+   * @param {string} url
+   * @returns {Promise<{dataUrl:string,width:number,height:number}>}
+   */
+  loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0);
+          resolve({ dataUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height });
+        } catch (e) {
+          reject(e);
+        }
+      };
+      img.onerror = () => reject(new Error('image load failed'));
+      img.src = url;
+    });
+  },
+
+  /**
+   * Renders an image block (chart, diagram, generated picture). data: URLs are
+   * embedded directly; http(s) URLs are fetched. On any failure, prints a small
+   * "[Image: alt] <url>" note so nothing is silently lost.
+   * @param {Object} part - { src, alt }
+   */
+  async renderImageBlock(part) {
+    const { doc, margin, contentWidth } = this;
+    const maxWidth = contentWidth - 6;
+
+    let dataUrl = null, natW = 0, natH = 0, fmt = 'PNG';
+    try {
+      if (part.src.startsWith('data:image/')) {
+        const info = await this.loadImage(part.src);
+        dataUrl = info.dataUrl; natW = info.width; natH = info.height;
+      } else if (/^https?:/i.test(part.src)) {
+        const info = await this.loadImage(part.src);
+        dataUrl = info.dataUrl; natW = info.width; natH = info.height;
+      }
+    } catch (e) {
+      dataUrl = null;
+    }
+
+    if (!dataUrl || !natW || !natH) {
+      // Fallback: labelled note (+ link to the source if it's a URL).
+      const label = `[Image: ${part.alt || 'image'}]`;
+      this.renderTextPart(this.normalizeText(label));
+      if (/^https?:/i.test(part.src)) {
+        this.renderTextPart(part.src); // shown as text; short enough to keep
+      }
+      return;
+    }
+
+    // Scale to fit width (px -> mm at 96dpi), cap height to most of a page.
+    let wMm = natW / 96 * 25.4;
+    let hMm = natH / 96 * 25.4;
+    if (wMm > maxWidth) { const r = maxWidth / wMm; wMm = maxWidth; hMm *= r; }
+    const maxH = this.pageHeight - 2 * this.margin - 10;
+    if (hMm > maxH) { const r = maxH / hMm; hMm = maxH; wMm *= r; }
+
+    this.checkPageBreak(hMm + 6);
+    const x = margin + (contentWidth - wMm) / 2; // center
+    try {
+      doc.addImage(dataUrl, fmt, x, this.yPosition, wMm, hMm);
+    } catch (e) {
+      this.renderTextPart(this.normalizeText(`[Image: ${part.alt || 'image'}]`));
+      return;
+    }
+    this.yPosition += hMm + 4;
+
+    // Caption
+    if (part.alt && part.alt !== 'Image') {
+      doc.setFontSize(8);
+      doc.setTextColor(120, 120, 120);
+      doc.setFont(this.bodyFont, 'normal');
+      this.checkPageBreak(5);
+      doc.text(this.normalizeText(part.alt), x, this.yPosition);
+      this.yPosition += 5;
+      doc.setTextColor(30, 30, 30);
+      doc.setFontSize(this.settings?.contentFontSize || 10);
+    }
+  },
+
+  /**
+   * Renders a video as a compact Google-style card: a small 16:9 thumbnail on
+   * the left, and title + channel + short description on the right, inside a
+   * bordered row. The whole card links to the video.
+   * @param {Object} part - { url, videoTitle, thumb, channel, description }
+   */
+  async renderVideoBlock(part) {
+    const { doc, margin, contentWidth } = this;
+
+    const title = this.normalizeText(part.videoTitle || 'Video');
+    const channel = this.normalizeText(part.channel || '');
+    const description = this.normalizeText(part.description || '');
+
+    // Card geometry
+    const pad = 3;
+    const thumbW = 46;                 // thumbnail width (mm)
+    const thumbH = thumbW * 9 / 16;    // 16:9
+    const gap = 4;
+    const textX = margin + pad + thumbW + gap;
+    const textW = contentWidth - pad * 2 - thumbW - gap;
+
+    // Try to fetch the thumbnail (best-effort).
+    let thumbData = null;
+    if (part.thumb) {
+      try { thumbData = await this.loadImage(part.thumb); } catch (e) { thumbData = null; }
+    }
+
+    // Measure the text column to size the card height.
+    doc.setFont(this.bodyFont, 'bold');
+    doc.setFontSize(10);
+    const titleLines = doc.splitTextToSize(title, textW).slice(0, 2); // max 2 lines
+    doc.setFont(this.bodyFont, 'normal');
+    doc.setFontSize(8);
+    const descLines = description ? doc.splitTextToSize(description, textW).slice(0, 2) : [];
+
+    const titleH = titleLines.length * 4.6;
+    const channelH = channel ? 4 : 0;
+    const descH = descLines.length * 3.8;
+    const textBlockH = titleH + channelH + descH + 2;
+    const cardH = Math.max(thumbH, textBlockH) + pad * 2;
+
+    this.checkPageBreak(cardH + 3);
+    const cardY = this.yPosition;
+
+    // Card border
+    doc.setDrawColor(210, 210, 210);
+    doc.setLineWidth(0.3);
+    doc.roundedRect(margin, cardY, contentWidth, cardH, 1.5, 1.5, 'S');
+
+    // Thumbnail (or gray placeholder)
+    const thumbX = margin + pad;
+    const thumbY = cardY + (cardH - thumbH) / 2;
+    if (thumbData) {
+      try { doc.addImage(thumbData.dataUrl, 'PNG', thumbX, thumbY, thumbW, thumbH); } catch (e) { thumbData = null; }
+    }
+    if (!thumbData) {
+      doc.setFillColor(235, 235, 235);
+      doc.rect(thumbX, thumbY, thumbW, thumbH, 'F');
+      doc.setFontSize(7); doc.setTextColor(150, 150, 150);
+      doc.text('video', thumbX + thumbW / 2, thumbY + thumbH / 2, { align: 'center' });
+    }
+
+    // Text column
+    let ty = cardY + pad + 3.6;
+    doc.setFont(this.bodyFont, 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(20, 20, 20);
+    titleLines.forEach(line => { doc.text(line, textX, ty); ty += 4.6; });
+
+    if (channel) {
+      doc.setFont(this.bodyFont, 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(110, 110, 110);
+      doc.text(channel, textX, ty); ty += 4;
+    }
+    if (descLines.length) {
+      doc.setFont(this.bodyFont, 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(130, 130, 130);
+      descLines.forEach(line => { doc.text(line, textX, ty); ty += 3.8; });
+    }
+
+    // Whole card is a clickable link to the video.
+    if (part.url) doc.link(margin, cardY, contentWidth, cardH, { url: part.url });
+
+    doc.setTextColor(30, 30, 30);
+    doc.setFont(this.bodyFont, 'normal');
+    this.yPosition = cardY + cardH + 3;
   },
 
   /**
@@ -507,6 +769,11 @@ const PDFExporter = {
     const displayLatexRegex = /\$\$([\s\S]+?)\$\$/g;
     // Inline LaTeX: $ ... $ (single $, but content must start with backslash to avoid false positives)
     const inlineLatexRegex = /\$(\\[a-zA-Z][\s\S]*?)\$/g;
+    // Media tokens emitted by extractors:
+    //   [[IMG:<url-or-dataurl>|<alt>]]   [[VIDEO:<url>|<title>|<thumb>]]
+    const imgRegex = /\[\[IMG:([\s\S]*?)\|([^\]]*)\]\]/g;
+    // [[VIDEO:url|title|thumb|channel|description]]  (channel/description optional)
+    const videoRegex = /\[\[VIDEO:([^|]*)\|([^|]*)\|([^|]*)\|?([^|]*)\|?([^\]]*)\]\]/g;
 
     let lastIndex = 0;
 
@@ -562,6 +829,35 @@ const PDFExporter = {
       }
     }
 
+    while ((match = imgRegex.exec(content)) !== null) {
+      const isInsideOther = blocks.some(b => match.index >= b.start && match.index < b.end);
+      if (!isInsideOther) {
+        blocks.push({
+          type: 'image',
+          start: match.index,
+          end: match.index + match[0].length,
+          src: match[1].trim(),
+          alt: (match[2] || '').trim()
+        });
+      }
+    }
+
+    while ((match = videoRegex.exec(content)) !== null) {
+      const isInsideOther = blocks.some(b => match.index >= b.start && match.index < b.end);
+      if (!isInsideOther) {
+        blocks.push({
+          type: 'video',
+          start: match.index,
+          end: match.index + match[0].length,
+          url: match[1].trim(),
+          videoTitle: (match[2] || 'Video').trim(),
+          thumb: (match[3] || '').trim(),
+          channel: (match[4] || '').trim(),
+          description: (match[5] || '').trim()
+        });
+      }
+    }
+
     // Sort by position
     blocks.sort((a, b) => a.start - b.start);
 
@@ -578,6 +874,10 @@ const PDFExporter = {
         parts.push({ type: 'table', content: block.content });
       } else if (block.type === 'latex') {
         parts.push({ type: 'latex', content: block.content, display: block.display });
+      } else if (block.type === 'image') {
+        parts.push({ type: 'image', src: block.src, alt: block.alt });
+      } else if (block.type === 'video') {
+        parts.push({ type: 'video', url: block.url, videoTitle: block.videoTitle, thumb: block.thumb, channel: block.channel, description: block.description });
       }
 
       lastIndex = block.end;
@@ -592,6 +892,198 @@ const PDFExporter = {
   },
 
   /**
+   * Measures the rendered width (mm) of a plain (marker-free) string, correctly
+   * accounting for PUA emoji glyphs which crash doc.getTextWidth() on the custom
+   * font. Normal runs are measured with getTextWidth in the current/optionally
+   * bold font; emoji runs use the known font-metric advance ratio.
+   * @param {string} plain - text with NO ** or link markup
+   * @param {boolean} bold
+   * @returns {number} width in mm
+   */
+  measureText(plain, bold = false) {
+    if (!plain) return 0;
+    const { doc } = this;
+    const fontSize = doc.getFontSize();
+    let width = 0;
+    for (const run of this.splitEmojiRuns(plain)) {
+      if (!run.text) continue;
+      if (run.isEmoji) {
+        // Emoji advance width = 2600/2048 = 1.27x font size (from font metrics)
+        width += Array.from(run.text).length * fontSize * 1.27 * 25.4 / 72;
+      } else {
+        doc.setFont(this.bodyFont, bold ? 'bold' : 'normal');
+        width += doc.getTextWidth(run.text);
+      }
+    }
+    return width;
+  },
+
+  /**
+   * Strips inline markup (**bold**, `code`, [text](url)) from a string, yielding
+   * the plain text that is actually drawn. Used for width measurement.
+   * @param {string} s
+   * @returns {string}
+   */
+  stripMarkup(s) {
+    return s
+      .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, '$1') // links -> visible text
+      .replace(/\*\*(.+?)\*\*/g, '$1')             // bold
+      .replace(/`([^`]+)`/g, '$1');                // inline code
+  },
+
+  /**
+   * Wraps marked-up text into lines that fit maxWidth, breaking ONLY on spaces
+   * (never mid-word) unless a single token is itself wider than the line, in
+   * which case it is hard-broken by character as a last resort. Markup tokens
+   * (**bold**, [text](url)) are kept attached to their word so styling never
+   * drifts across a wrap boundary.
+   *
+   * This intentionally does NOT use doc.splitTextToSize (which trims/collapses
+   * whitespace and made index-remapping drop characters — the truncation bug).
+   *
+   * @param {string} marked - text that may contain ** and [text](url)
+   * @param {number} maxWidth - available width in mm
+   * @returns {string[]} array of marked-up lines
+   */
+  /**
+   * Splits marked text into tokens on spaces, but treats each [text](url) link
+   * as a single atomic token (even though its label may contain spaces), so
+   * wrapping never breaks inside link markup.
+   * @param {string} marked
+   * @returns {string[]}
+   */
+  tokenizeKeepingLinks(marked) {
+    const tokens = [];
+    const linkRe = /\[[^\]]+\]\([^)]+\)/g;
+    let last = 0;
+    let m;
+    const pushWords = (s) => {
+      s.split(/ +/).forEach(w => { if (w) tokens.push(w); });
+    };
+    while ((m = linkRe.exec(marked)) !== null) {
+      // Text before the link: split on spaces.
+      if (m.index > last) pushWords(marked.slice(last, m.index));
+      // The link itself, plus any non-space chars stuck to it (e.g. a trailing
+      // "." or "," ), stays attached so punctuation doesn't orphan.
+      let tok = m[0];
+      let after = linkRe.lastIndex;
+      while (after < marked.length && !/\s/.test(marked[after])) {
+        tok += marked[after]; after++;
+      }
+      // Leading punctuation already handled by preceding split; push as one.
+      tokens.push(tok);
+      linkRe.lastIndex = after;
+      last = after;
+    }
+    if (last < marked.length) pushWords(marked.slice(last));
+    return tokens.filter(t => t.length > 0);
+  },
+
+  wrapMarkedText(marked, maxWidth) {
+    if (!marked) return [''];
+    // Tokenise on spaces, but keep whole [text](url) links as ONE token so a
+    // link (whose visible text contains spaces) is never split across a line
+    // boundary — a split link would render as literal markdown.
+    const words = this.tokenizeKeepingLinks(marked);
+    if (words.length === 0) return [''];
+
+    const lines = [];
+    let current = '';
+
+    const widthOf = (markedStr) => this.measureText(this.stripMarkup(markedStr));
+
+    // A token holding link markup must never be char-broken (that would split
+    // "[text](url)" and render it literally); place it whole, even if it
+    // slightly overflows the line width.
+    const hasLink = (t) => /\[[^\]]+\]\([^)]+\)/.test(t);
+
+    for (let word of words) {
+      const candidate = current ? current + ' ' + word : word;
+      if (widthOf(candidate) <= maxWidth || !current) {
+        // Fits, or line is empty (must place at least something)
+        if (widthOf(candidate) <= maxWidth) {
+          current = candidate;
+          continue;
+        }
+      }
+      if (!current) {
+        if (hasLink(word)) {
+          // Over-wide link token: emit whole on its own line.
+          lines.push(word);
+          current = '';
+        } else {
+          // Single word wider than the whole line — hard-break by character.
+          const pieces = this.hardBreakWord(word, maxWidth);
+          for (let i = 0; i < pieces.length - 1; i++) lines.push(pieces[i]);
+          current = pieces[pieces.length - 1];
+        }
+      } else {
+        lines.push(current);
+        // The word itself might still be too wide for a fresh line.
+        if (widthOf(word) > maxWidth && !hasLink(word)) {
+          const pieces = this.hardBreakWord(word, maxWidth);
+          for (let i = 0; i < pieces.length - 1; i++) lines.push(pieces[i]);
+          current = pieces[pieces.length - 1];
+        } else {
+          current = word;
+        }
+      }
+    }
+    if (current) lines.push(current);
+    return this.rebalanceBold(lines.length ? lines : ['']);
+  },
+
+  /**
+   * Ensures **bold** spans that were split across a wrap boundary stay bold:
+   * if a line leaves a bold run open (odd count of `**`), close it at the end
+   * of that line and reopen it at the start of the next line. Prevents literal
+   * `**` leaking into the output and lost bold styling.
+   * @param {string[]} lines
+   * @returns {string[]}
+   */
+  rebalanceBold(lines) {
+    let open = false;
+    return lines.map(line => {
+      let out = line;
+      if (open) out = '**' + out;           // continue previous bold
+      const count = (out.match(/\*\*/g) || []).length;
+      if (count % 2 === 1) {                 // this line leaves bold open
+        out = out + '**';
+        open = true;
+      } else {
+        open = false;
+      }
+      return out;
+    });
+  },
+
+  /**
+   * Hard-breaks a single over-long token by character. Preserves markup by
+   * operating on the plain text and re-wrapping bold if the whole token was
+   * bold; for simplicity long tokens keep their outer markup only on the first
+   * piece (rare edge case — very long unbroken strings like URLs/hashes).
+   * @param {string} word
+   * @param {number} maxWidth
+   * @returns {string[]}
+   */
+  hardBreakWord(word, maxWidth) {
+    const chars = Array.from(word);
+    const pieces = [];
+    let buf = '';
+    for (const ch of chars) {
+      const test = buf + ch;
+      if (this.measureText(this.stripMarkup(test)) > maxWidth && buf) {
+        pieces.push(buf);
+        buf = ch;
+      } else {
+        buf = test;
+      }
+    }
+    if (buf) pieces.push(buf);
+    return pieces.length ? pieces : [word];
+  },
+
+  /**
    * Renders a text part with list support
    * @param {string} content
    */
@@ -599,7 +1091,7 @@ const PDFExporter = {
     const { doc, margin, contentWidth } = this;
     const s = this.settings || {};
 
-    doc.setFont(undefined, 'normal');
+    doc.setFont(this.bodyFont, 'normal');
     doc.setFontSize(s.contentFontSize || 10);
     doc.setTextColor(30, 30, 30);
 
@@ -631,12 +1123,12 @@ const PDFExporter = {
         const headingSize = baseFontSize + Math.max(0, 4 - level);
         this.yPosition += 3;
         this.checkPageBreak(8);
-        doc.setFont(undefined, 'bold');
+        doc.setFont(this.bodyFont, 'bold');
         doc.setFontSize(headingSize);
         const normalizedHeading = this.normalizeText(headingText);
         const segments = [{ text: normalizedHeading, bold: true }];
         this.renderFormattedLine(segments, margin + 3);
-        doc.setFont(undefined, 'normal');
+        doc.setFont(this.bodyFont, 'normal');
         doc.setFontSize(baseFontSize);
         this.yPosition += headingSize * 0.5 + 3;
         return;
@@ -647,73 +1139,25 @@ const PDFExporter = {
       // Render bullet/number
       if (bulletChar) {
         this.checkPageBreak(6);
-        doc.setFont(undefined, 'bold');
+        doc.setFont(this.bodyFont, 'bold');
         doc.text(bulletChar, margin + 3, this.yPosition);
-        doc.setFont(undefined, 'normal');
+        doc.setFont(this.bodyFont, 'normal');
       }
 
-      // Render text with wrapping and bold support
-      const cleanText = text.replace(/`([^`]+)`/g, '$1');
-      // Strip ** markers for width calculation so line-wrapping is accurate
-      const textForWrapping = cleanText.replace(/\*\*(.+?)\*\*/g, '$1');
-      // Replace PUA emoji with 'W' for width estimation (splitTextToSize can't measure PUA glyphs)
-      const textForMeasure = textForWrapping.replace(/[\uE000-\uE14E]/g, 'W');
+      // Render text with wrapping and bold support.
+      // Strip inline-code backticks but KEEP ** and [text](url) markup so styling
+      // stays attached to its word through wrapping (no cross-line index drift).
+      const markedText = text.replace(/`([^`]+)`/g, '$1');
       const availableWidth = bulletChar ? contentWidth - (indent - margin) - 3 : contentWidth - 6;
-      const measureLines = doc.splitTextToSize(textForMeasure, availableWidth);
-      // Map the line breaks back onto the original text (preserving PUA chars)
-      const lines = [];
-      let srcIdx = 0;
-      measureLines.forEach(ml => {
-        lines.push(textForWrapping.substring(srcIdx, srcIdx + ml.length));
-        srcIdx += ml.length;
-        // Skip whitespace at line break boundaries
-        while (srcIdx < textForWrapping.length && textForWrapping[srcIdx] === ' ') srcIdx++;
-      });
-      if (srcIdx < textForWrapping.length) {
-        lines.push(textForWrapping.substring(srcIdx));
-      }
 
-      // Build a mapping: consume from the original text with markers to re-apply bold per line
-      let remaining = cleanText;
-      lines.forEach((line, i) => {
+      // Word-based wrap: breaks on spaces only, never drops characters.
+      const lines = this.wrapMarkedText(markedText, availableWidth);
+
+      lines.forEach((line) => {
         this.checkPageBreak(6);
-        const xPos = i === 0 && bulletChar ? indent : (bulletChar ? indent : margin + 3);
-
-        // Find matching portion in the original text (with ** markers)
-        const plainLineLen = line.length;
-        let consumed = 0;
-        let markedLine = '';
-        let ri = 0;
-        while (consumed < plainLineLen && ri < remaining.length) {
-          if (remaining[ri] === '*' && remaining[ri + 1] === '*') {
-            // Find closing **
-            const closeIdx = remaining.indexOf('**', ri + 2);
-            if (closeIdx !== -1) {
-              const boldContent = remaining.substring(ri + 2, closeIdx);
-              const canConsume = Math.min(boldContent.length, plainLineLen - consumed);
-              markedLine += '**' + boldContent.substring(0, canConsume) + '**';
-              consumed += canConsume;
-              if (canConsume === boldContent.length) {
-                ri = closeIdx + 2;
-              } else {
-                // Partial bold — adjust remaining for next line
-                remaining = remaining.substring(0, ri + 2) + boldContent.substring(canConsume) + remaining.substring(closeIdx);
-                ri = ri + 2 + canConsume + 2;
-              }
-            } else {
-              markedLine += remaining[ri];
-              consumed++;
-              ri++;
-            }
-          } else {
-            markedLine += remaining[ri];
-            consumed++;
-            ri++;
-          }
-        }
-        remaining = remaining.substring(ri);
-
-        const segments = this.parseBoldSegments(markedLine);
+        const xPos = bulletChar ? indent : margin + 3;
+        // parseInlineSegments handles both **bold** and [text](url) per line.
+        const segments = this.parseInlineSegments(line);
         this.renderFormattedLine(segments, xPos);
         this.yPosition += 5;
       });
@@ -762,7 +1206,7 @@ const PDFExporter = {
         this.yPosition += 4;
       });
       this.yPosition += 4;
-      doc.setFont('helvetica', 'normal');
+      doc.setFont(this.bodyFont, 'normal');
       doc.setTextColor(30, 30, 30);
     }
   },
@@ -788,6 +1232,46 @@ const PDFExporter = {
 
     if (lastIndex < text.length) {
       segments.push({ text: text.substring(lastIndex), bold: false });
+    }
+
+    return segments.length > 0 ? segments : [{ text, bold: false }];
+  },
+
+  /**
+   * Parses a line into styled segments, handling BOTH **bold** and
+   * [text](url) markdown links. Links become segments with a `url` field so
+   * renderFormattedLine can draw them in link colour and register a clickable
+   * area. Bold can appear inside link text and vice-versa (link wins for the
+   * click target; bold still applies to the glyphs).
+   * @param {string} text
+   * @returns {Array<{text: string, bold: boolean, url?: string}>}
+   */
+  parseInlineSegments(text) {
+    const segments = [];
+    // Tokenise on links first, then bold within each non-link chunk.
+    const linkRegex = /\[([^\]]+)\]\(([^)]+)\)/g;
+    let lastIndex = 0;
+    let match;
+
+    const pushBold = (chunk, url) => {
+      // Reuse bold parsing, then tag with url if present.
+      this.parseBoldSegments(chunk).forEach(seg => {
+        if (!seg.text) return;
+        segments.push(url ? { ...seg, url } : seg);
+      });
+    };
+
+    while ((match = linkRegex.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        pushBold(text.substring(lastIndex, match.index), null);
+      }
+      const label = match[1];
+      const url = match[2].trim();
+      pushBold(label, url);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < text.length) {
+      pushBold(text.substring(lastIndex), null);
     }
 
     return segments.length > 0 ? segments : [{ text, bold: false }];
@@ -833,6 +1317,12 @@ const PDFExporter = {
     segments.forEach(segment => {
       if (!segment.text) return;
 
+      const isLink = !!segment.url;
+      if (isLink) {
+        doc.setTextColor(37, 99, 235); // link blue (#2563EB)
+      }
+
+      const segStartX = currentX;
       const runs = this.splitEmojiRuns(segment.text);
       runs.forEach(run => {
         if (!run.text) return;
@@ -841,16 +1331,29 @@ const PDFExporter = {
           doc.text(run.text, currentX, this.yPosition);
           // Emoji advance width = 2600/2048 = 1.27x font size (from font metrics)
           const fontSize = doc.getFontSize();
-          currentX += run.text.length * fontSize * 1.27 * 25.4 / 72;
+          currentX += Array.from(run.text).length * fontSize * 1.27 * 25.4 / 72;
         } else {
-          doc.setFont('helvetica', segment.bold ? 'bold' : 'normal');
+          doc.setFont(this.bodyFont, segment.bold ? 'bold' : 'normal');
           doc.text(run.text, currentX, this.yPosition);
           currentX += doc.getTextWidth(run.text);
         }
       });
+
+      if (isLink) {
+        const segWidth = currentX - segStartX;
+        // Underline
+        doc.setDrawColor(37, 99, 235);
+        doc.setLineWidth(0.2);
+        doc.line(segStartX, this.yPosition + 0.6, currentX, this.yPosition + 0.6);
+        // Clickable area (a little taller than the text)
+        const fontSize = doc.getFontSize();
+        const linkH = fontSize * 0.3528 + 1;
+        doc.link(segStartX, this.yPosition - linkH * 0.7, segWidth, linkH, { url: segment.url });
+        doc.setTextColor(30, 30, 30); // restore body colour
+      }
     });
 
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(this.bodyFont, 'normal');
   },
 
   /**
@@ -898,31 +1401,29 @@ const PDFExporter = {
     try {
       doc.setFont('courier', 'normal');
     } catch {
-      doc.setFont('helvetica', 'normal');
+      doc.setFont(this.bodyFont, 'normal');
     }
     doc.setFontSize(8);
 
     const codeWidth = contentWidth - 10;
     const lines = [];
 
-    // Normalize each line of code to handle any problematic characters
+    // Normalize each line with a CODE-SAFE normalizer that preserves spaces
+    // (indentation) and never does symbol substitutions — those mangled code
+    // (e.g. ".o" vs ".0", lost indentation). Wrapping keeps original spacing.
     part.content.split('\n').forEach(line => {
       if (!line) {
         lines.push('');
       } else {
-        const normalizedLine = this.normalizeText(line);
+        const normalizedLine = this.normalizeCodeText(line);
         lines.push(...doc.splitTextToSize(normalizedLine, codeWidth));
       }
     });
 
+    const s = this.settings || {};
+    const outline = (s.boxStyle === 'outline');
     const lineHeight = 4;
-    const blockHeight = Math.min(lines.length * lineHeight + 12, pageHeight - this.margin * 2);
-    this.checkPageBreak(Math.min(blockHeight, 50));
-
-    // Styling
-    doc.setFillColor(245, 245, 245);
-    doc.setDrawColor(180, 180, 180);
-    doc.setLineWidth(0.3);
+    this.checkPageBreak(20);
 
     // Language label
     doc.setFontSize(7);
@@ -930,26 +1431,55 @@ const PDFExporter = {
     doc.text((part.language || 'CODE').toUpperCase(), margin + 4, this.yPosition + 2);
     this.yPosition += 8;
 
-    // Code content
-    doc.setFontSize(8);
-    doc.setTextColor(40, 40, 40);
-
-    lines.forEach(line => {
-      if (this.checkPageBreak(lineHeight + 2)) {
-        try {
-          doc.setFont('courier', 'normal');
-        } catch {
-          doc.setFont('helvetica', 'normal');
-        }
-        doc.setFontSize(8);
-        doc.setTextColor(40, 40, 40);
+    const setCodeFont = () => {
+      try { doc.setFont('courier', 'normal'); } catch { doc.setFont(this.bodyFont, 'normal'); }
+      doc.setFontSize(8);
+    };
+    // Draw the box for one page-portion (fill/border) BEFORE the text so the
+    // fill never covers the glyphs (jsPDF has no z-order).
+    const drawBox = (topY, bottomY) => {
+      if (bottomY <= topY) return;
+      if (outline) {
+        doc.setFillColor(255, 255, 255);
+        doc.setDrawColor(60, 60, 60);
+        doc.setLineWidth(0.4);
+        doc.rect(margin + 2, topY, contentWidth - 4, bottomY - topY, 'FD'); // fill+border
+      } else {
+        doc.setFillColor(245, 245, 245);
+        doc.rect(margin + 2, topY, contentWidth - 4, bottomY - topY, 'F');
       }
-      doc.text(line || ' ', margin + 5, this.yPosition);
-      this.yPosition += lineHeight;
-    });
+    };
+
+    // Group lines into page-portions, drawing each portion's box then its text.
+    const textColor = outline ? 20 : 40;
+    let i = 0;
+    while (i < lines.length) {
+      // How many lines fit on the current page?
+      const avail = (this.pageHeight - this.margin) - this.yPosition;
+      let fit = Math.max(1, Math.floor(avail / lineHeight));
+      const pageLines = lines.slice(i, i + fit);
+      const boxTop = this.yPosition - 2;
+      const boxBottom = this.yPosition + pageLines.length * lineHeight;
+
+      drawBox(boxTop, boxBottom);
+
+      setCodeFont();
+      doc.setTextColor(textColor, textColor, textColor);
+      pageLines.forEach(line => {
+        this.yPosition += lineHeight;
+        doc.text(line || ' ', margin + 5, this.yPosition - 1);
+      });
+
+      i += pageLines.length;
+      if (i < lines.length) {
+        // More lines remain — move to a new page.
+        doc.addPage();
+        this.yPosition = this.margin;
+      }
+    }
 
     this.yPosition += 6;
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(this.bodyFont, 'normal');
     doc.setLineWidth(0.2);
   },
 
@@ -981,57 +1511,85 @@ const PDFExporter = {
 
     if (rows.length === 0) return;
 
-    // Calculate column widths
     const numCols = Math.max(...rows.map(r => r.length));
-    const colWidth = (contentWidth - 10) / numCols;
-    const rowHeight = 7;
-    const tableStartY = this.yPosition;
+    const tableWidth = contentWidth - 6;
+    const colWidth = tableWidth / numCols;
+    const cellPadX = 2;
+    const cellFontSize = 9;
+    const lineH = 4.2;      // height per wrapped text line
+    const cellPadY = 2;     // vertical padding inside a cell
+    const tableLeft = margin + 3;
 
-    // Check if we need a page break for at least header + 1 row
-    this.checkPageBreak(rowHeight * 2 + 10);
-
-    doc.setFontSize(9);
+    doc.setFontSize(cellFontSize);
     doc.setLineWidth(0.3);
 
-    rows.forEach((row, rowIdx) => {
-      // Check for page break
-      if (this.checkPageBreak(rowHeight + 2)) {
-        doc.setFontSize(9);
+    // Pre-wrap every cell so we know each row's height (tallest cell wins).
+    // Uses bodyFont metrics so diacritics/Cyrillic measure correctly.
+    const wrappedRows = rows.map((row, rowIdx) => {
+      doc.setFont(this.bodyFont, rowIdx === 0 ? 'bold' : 'normal');
+      const cells = [];
+      let maxLines = 1;
+      for (let c = 0; c < numCols; c++) {
+        const raw = this.normalizeText(row[c] != null ? row[c] : '');
+        const wrapped = doc.splitTextToSize(raw, colWidth - cellPadX * 2) || [''];
+        cells.push(wrapped.length ? wrapped : ['']);
+        maxLines = Math.max(maxLines, wrapped.length || 1);
       }
-
-      const rowY = this.yPosition;
-
-      // Draw row background (header gets different color)
-      if (rowIdx === 0) {
-        doc.setFillColor(240, 240, 240);
-        doc.rect(margin + 3, rowY - 5, contentWidth - 6, rowHeight, 'F');
-        doc.setFont(undefined, 'bold');
-      } else {
-        doc.setFont(undefined, 'normal');
-      }
-
-      // Draw cells
-      doc.setTextColor(30, 30, 30);
-      row.forEach((cell, colIdx) => {
-        const cellX = margin + 5 + (colIdx * colWidth);
-        const cellText = doc.splitTextToSize(cell, colWidth - 4)[0] || ''; // Truncate if needed
-        doc.text(cellText, cellX, rowY);
-      });
-
-      // Draw horizontal line
-      doc.setDrawColor(200, 200, 200);
-      doc.line(margin + 3, rowY + 2, margin + contentWidth - 3, rowY + 2);
-
-      this.yPosition += rowHeight;
+      return { cells, height: maxLines * lineH + cellPadY * 2 };
     });
 
-    // Draw outer border
-    doc.setDrawColor(180, 180, 180);
-    const tableHeight = this.yPosition - tableStartY;
-    doc.rect(margin + 3, tableStartY - 5, contentWidth - 6, tableHeight + 2);
+    // Draw each row, breaking to a new page when a full row won't fit.
+    wrappedRows.forEach((wr, rowIdx) => {
+      this.checkPageBreak(wr.height + 2);
+      const rowY = this.yPosition;
+
+      // Header background
+      if (rowIdx === 0) {
+        doc.setFillColor(240, 240, 240);
+        doc.rect(tableLeft, rowY, tableWidth, wr.height, 'F');
+        doc.setFont(this.bodyFont, 'bold');
+      } else {
+        doc.setFont(this.bodyFont, 'normal');
+      }
+
+      // Cell text (top-aligned, wrapped). Use renderFormattedLine so emoji and
+      // **bold** inside cells render correctly (emoji font switching etc.).
+      doc.setTextColor(30, 30, 30);
+      const savedY = this.yPosition;
+      wr.cells.forEach((lines, colIdx) => {
+        const cellX = tableLeft + colIdx * colWidth + cellPadX;
+        let textY = rowY + cellPadY + lineH - 1;
+        lines.forEach(line => {
+          this.yPosition = textY;
+          let segs = this.parseInlineSegments(line);
+          if (rowIdx === 0) segs = segs.map(s => ({ ...s, bold: true })); // header bold
+          this.renderFormattedLine(segs, cellX);
+          textY += lineH;
+        });
+      });
+      this.yPosition = savedY;
+      // renderFormattedLine resets to normal weight; restore header bold state
+      // is not needed since each row re-sets font at its top.
+
+      // Grid: top border (first row only), bottom border, vertical separators
+      // including the outer left/right edges. Drawn per-row so page breaks are
+      // handled correctly.
+      doc.setDrawColor(190, 190, 190);
+      if (rowIdx === 0) {
+        doc.line(tableLeft, rowY, tableLeft + tableWidth, rowY);
+      }
+      doc.line(tableLeft, rowY + wr.height, tableLeft + tableWidth, rowY + wr.height);
+      for (let c = 0; c <= numCols; c++) {
+        const x = tableLeft + c * colWidth;
+        doc.line(x, rowY, x, rowY + wr.height);
+      }
+
+      this.yPosition += wr.height;
+    });
 
     this.yPosition += 6;
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(this.bodyFont, 'normal');
+    doc.setLineWidth(0.2);
   },
 
   /**
