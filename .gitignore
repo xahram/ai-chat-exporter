@@ -1,0 +1,14 @@
+# Local editor history
+.history/
+
+# Test artifacts / exports (never part of the extension)
+*.pdf
+*.png
+!assets/**/*.png
+Screenshot*.png
+
+# Build outputs / packages
+*.zip
+
+# OS cruft
+.DS_Store

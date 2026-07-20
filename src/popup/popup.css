@@ -321,7 +321,8 @@ body {
 }
 
 .setting-row input[type="text"],
-.setting-row input[type="number"] {
+.setting-row input[type="number"],
+.setting-row select {
   padding: 6px 10px;
   border: 1px solid #e5e5e5;
   border-radius: 6px;
@@ -333,7 +334,8 @@ body {
 }
 
 .setting-row input[type="text"]:focus,
-.setting-row input[type="number"]:focus {
+.setting-row input[type="number"]:focus,
+.setting-row select:focus {
   outline: none;
   border-color: #6366f1;
   background: #fff;

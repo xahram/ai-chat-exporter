@@ -8,8 +8,11 @@ const ChatGPTExtractor = {
    * Main entry point - extracts conversation data from current page
    * @returns {Object} Conversation data with title, messages, export date, and warnings
    */
-  extract() {
-    const container = this.findChatContainer();
+  async extract() {
+    let container = this.findChatContainer();
+    await this.autoScroll(container);
+    container = this.findChatContainer();
+
     const hasHiddenContent = this.checkForHiddenContent(container);
     const messages = this.extractMessages(container);
 
@@ -20,6 +23,56 @@ const ChatGPTExtractor = {
       hasHiddenContent,
       platform: 'chatgpt'
     };
+  },
+
+  /**
+   * Scrolls the conversation to force lazy/virtualised turns to render before
+   * extraction. ChatGPT virtualises long threads. Stops when message count +
+   * scrollHeight are stable or a time budget elapses.
+   * @param {HTMLElement} container
+   */
+  async autoScroll(container) {
+    const scroller = this.findScrollable(container);
+    if (!scroller) return;
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const countTurns = () => document.querySelectorAll('[data-message-author-role], [data-message-id]').length;
+
+    const maxMs = 30000;
+    const start = Date.now();
+    let stable = 0;
+    let lastCount = countTurns();
+    let lastHeight = scroller.scrollHeight;
+
+    while (Date.now() - start < maxMs && stable < 3) {
+      scroller.scrollTop = 0;
+      await sleep(400);
+      scroller.scrollTop = scroller.scrollHeight;
+      await sleep(400);
+      const count = countTurns();
+      const height = scroller.scrollHeight;
+      if (count === lastCount && height === lastHeight) stable++;
+      else stable = 0;
+      lastCount = count;
+      lastHeight = height;
+    }
+    scroller.scrollTop = scroller.scrollHeight;
+    await sleep(150);
+  },
+
+  /**
+   * Finds the nearest scrollable ancestor of the chat container.
+   * @param {HTMLElement} container
+   * @returns {HTMLElement|null}
+   */
+  findScrollable(container) {
+    let el = container;
+    while (el && el !== document.body) {
+      const style = getComputedStyle(el);
+      if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 20) return el;
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
   },
 
   /**
@@ -244,15 +297,120 @@ const ChatGPTExtractor = {
   },
 
   /**
+   * Strips a leading UI role label ("You said:", "ChatGPT said:", "Assistant:")
+   * that some DOM structures include as visible/screen-reader text. Only removes
+   * it when it's the very first thing — never touches real content.
+   * @param {string} text
+   * @returns {string}
+   */
+  stripRoleLabel(text) {
+    return text.replace(
+      /^\s*(you said|chatgpt said|assistant said|assistant|chatgpt)\s*[:：]?\s+/i,
+      ''
+    );
+  },
+
+  /**
+   * Collapses spaces / trims lines EXCEPT inside fenced code blocks, preserving
+   * code indentation.
+   * @param {string} text
+   * @returns {string}
+   */
+  normalizeLinesPreservingCode(text) {
+    let inCode = false;
+    return text.split('\n').map(line => {
+      if (/^\s*```/.test(line)) {
+        inCode = !inCode;
+        return line.trim();
+      }
+      if (inCode) return line.replace(/\s+$/, '');
+      return line.replace(/  +/g, ' ').trim();
+    }).join('\n');
+  },
+
+  /**
    * Extracts formatted text preserving code blocks, lists, and tables
    * @param {HTMLElement} element
    * @returns {string}
    */
+  /**
+   * Replaces media (images, charts, video embeds) in the clone with text tokens
+   * the PDF renderer understands. See gemini-extractor for the token format.
+   * @param {HTMLElement} clone
+   * @param {Array<string|null>} canvasData
+   */
+  captureMedia(clone, canvasData) {
+    const ytId = (url) => {
+      const m = url.match(/(?:youtube\.com\/(?:watch\?v=|embed\/)|youtu\.be\/)([\w-]{11})/);
+      return m ? m[1] : null;
+    };
+    clone.querySelectorAll('iframe[src*="youtube"], iframe[src*="youtu.be"]').forEach(f => {
+      const src = f.getAttribute('src') || '';
+      const id = ytId(src);
+      const watch = id ? `https://www.youtube.com/watch?v=${id}` : src;
+      const title = (f.getAttribute('title') || 'YouTube video').trim();
+      const thumb = id ? `https://img.youtube.com/vi/${id}/hqdefault.jpg` : '';
+      f.replaceWith(document.createTextNode(`\n[[VIDEO:${watch}|${title}|${thumb}]]\n`));
+    });
+    Array.from(clone.querySelectorAll('canvas')).forEach((c, i) => {
+      const data = canvasData[i];
+      c.replaceWith(document.createTextNode(data ? `\n[[IMG:${data}|Chart]]\n` : '\n[Chart or diagram]\n'));
+    });
+    clone.querySelectorAll('img').forEach(img => {
+      const src = (img.getAttribute('src') || '').trim();
+      const alt = (img.getAttribute('alt') || 'Image').trim().replace(/[|\]]/g, ' ');
+      if (!src) { img.remove(); return; }
+      const w = parseInt(img.getAttribute('width')) || img.naturalWidth || 0;
+      if (w && w < 24) { img.remove(); return; }
+      if (src.startsWith('data:image/') || /^https?:/i.test(src)) {
+        img.replaceWith(document.createTextNode(`\n[[IMG:${src}|${alt}]]\n`));
+      } else {
+        img.remove();
+      }
+    });
+  },
+
   extractFormattedText(element) {
+    // Snapshot live canvas pixels before cloning (clones lose them).
+    const liveCanvases = Array.from(element.querySelectorAll('canvas'));
+    const canvasData = liveCanvases.map(c => {
+      try { if (c.width > 4 && c.height > 4) return c.toDataURL('image/png'); } catch (e) {}
+      return null;
+    });
+
     const clone = element.cloneNode(true);
+
+    // Capture generated images (e.g. DALL·E), charts and video embeds.
+    this.captureMedia(clone, canvasData);
 
     // Remove copy buttons and other UI elements
     clone.querySelectorAll('button, [class*="copy"], [class*="toolbar"]').forEach(el => el.remove());
+
+    // Remove screen-reader-only labels like "You said:" / "ChatGPT said:" that
+    // are UI chrome, not conversation content (users asked us not to inject
+    // "You said" into their exported text — this is where it leaks in).
+    // NOTE: only .sr-only — do NOT strip [aria-hidden] (KaTeX MathML uses it).
+    clone.querySelectorAll('.sr-only, [class*="sr-only"]').forEach(el => el.remove());
+
+    // Convert web-search citation pills into clean [n] markers + a Sources list.
+    // Must run BEFORE the general <a> handler so citation links aren't turned
+    // into normal [text](url) links.
+    const sources = this.handleCitations(clone);
+
+    // Preserve hyperlinks as markdown [text](url). Skip code, empty, and
+    // javascript:/anchor links; collapse "[url](url)" to just the url.
+    clone.querySelectorAll('a[href]').forEach(a => {
+      if (a.closest('pre')) return;
+      const href = (a.getAttribute('href') || '').trim();
+      const label = (a.textContent || '').trim();
+      if (!href || !label) return;
+      if (/^javascript:/i.test(href) || href.startsWith('#')) return;
+      if (label === href) {
+        a.replaceWith(document.createTextNode(href));
+      } else {
+        a.replaceWith(document.createTextNode(`[${label}](${href})`));
+      }
+    });
 
     // Handle KaTeX math equations - preserve raw LaTeX for PDF renderer
     clone.querySelectorAll('.katex').forEach(katex => {
@@ -353,11 +511,113 @@ const ChatGPTExtractor = {
     // Get final text
     let text = clone.textContent || '';
 
-    // Normalize whitespace
-    text = text.split('\n').map(line => line.replace(/  +/g, ' ').trim()).join('\n');
+    // Normalize whitespace (but preserve code-block indentation)
+    text = this.normalizeLinesPreservingCode(text);
     text = text.replace(/\n{3,}/g, '\n\n');
+    text = this.stripRoleLabel(text);
+    text = this.appendSources(text, sources);
 
     return text.trim();
+  },
+
+  /**
+   * Converts web-search citation pills into inline [n] markers and returns an
+   * ordered, de-duplicated list of {n, title, url} sources. Handles the common
+   * ChatGPT patterns: <sup> citation groups, and inline <a> chips that link to
+   * a source and whose visible text is short/numeric or carries a citation-ish
+   * class or data attribute. Anything not recognised as a citation is left for
+   * the normal link handler.
+   * @param {HTMLElement} clone
+   * @returns {Array<{n:number,title:string,url:string}>}
+   */
+  handleCitations(clone) {
+    const sources = [];
+    const urlToN = new Map();
+    const refFor = (url, title) => {
+      const key = url || title;
+      if (urlToN.has(key)) return urlToN.get(key);
+      const n = sources.length + 1;
+      urlToN.set(key, n);
+      sources.push({ n, title: (title || '').trim(), url: url || '' });
+      return n;
+    };
+
+    // ChatGPT web-search citation pills are real <a href> chips containing a
+    // favicon <img>, the source name, a "+N" count, AND a hidden duplicate copy
+    // (opacity:0, for the hover animation). Left alone they produced garbled
+    // output: "[Image: Image]" (favicon), the favicon URL on its own line, and
+    // the whole thing doubled. Convert each pill to ONE clean inline link:
+    //   [SourceName +N](real-url)   — favicon + duplicate dropped.
+    clone.querySelectorAll('a[href]').forEach(a => {
+      if (a.closest('pre')) return;
+      const favicon = a.querySelector('img[src*="s2/favicons"], img[src*="favicon"]');
+      const nameEl = a.querySelector('span.truncate, span[class*="truncate"]');
+      if (!favicon && !nameEl) return; // not a pill
+      const href = (a.getAttribute('href') || '').trim();
+      if (!/^https?:/i.test(href)) { return; }
+      // Source name: first truncate span (there are 2 — visible + hidden dup).
+      let name = (nameEl?.textContent || '').trim();
+      // "+N" more-count, if present.
+      let plus = '';
+      a.querySelectorAll('span').forEach(s => {
+        const t = (s.textContent || '').trim();
+        if (/^\+\d+$/.test(t) && !plus) plus = ' ' + t;
+      });
+      if (!name) name = 'source';
+      const clean = href.replace(/[?&]utm_source=chatgpt\.com/i, '').replace(/\?$/, '');
+      a.replaceWith(document.createTextNode(`[${name}${plus}](${clean})`));
+    });
+
+    const isCitationAnchor = (a) => {
+      const cls = (a.className || '').toString().toLowerCase();
+      if (/citation|reference|source|footnote|cite/.test(cls)) return true;
+      if (a.hasAttribute('data-citation') || a.hasAttribute('data-source')) return true;
+      // Small chip: short/numeric visible text that links out to a real page.
+      const t = (a.textContent || '').trim();
+      const href = (a.getAttribute('href') || '');
+      const external = /^https?:/i.test(href);
+      if (external && (/^\d{1,3}$/.test(t) || (t.length <= 24 && a.closest('sup')))) return true;
+      return false;
+    };
+
+    // <sup> citation groups (may contain one or more anchors).
+    clone.querySelectorAll('sup').forEach(sup => {
+      const anchors = Array.from(sup.querySelectorAll('a[href]'));
+      if (anchors.length === 0) return;
+      const markers = anchors.map(a => {
+        const url = (a.getAttribute('href') || '').trim();
+        const title = a.getAttribute('title') || a.textContent || '';
+        return `[${refFor(url, title)}]`;
+      });
+      sup.replaceWith(document.createTextNode(markers.join('')));
+    });
+
+    // Standalone citation anchors elsewhere in the flow.
+    clone.querySelectorAll('a[href]').forEach(a => {
+      if (a.closest('pre')) return;
+      if (!isCitationAnchor(a)) return;
+      const url = (a.getAttribute('href') || '').trim();
+      const title = a.getAttribute('title') || a.textContent || '';
+      a.replaceWith(document.createTextNode(`[${refFor(url, title)}]`));
+    });
+
+    return sources;
+  },
+
+  /**
+   * Appends a "Sources" section listing the citation URLs, if any were found.
+   * @param {string} text
+   * @param {Array<{n:number,title:string,url:string}>} sources
+   * @returns {string}
+   */
+  appendSources(text, sources) {
+    if (!sources || sources.length === 0) return text;
+    const lines = sources.map(s => {
+      // Make the URL a clickable markdown link; show the title as its label.
+      const label = s.title && s.title !== s.url ? s.title : s.url;
+      return s.url ? `${s.n}. [${label}](${s.url})` : `${s.n}. ${label}`;
+    });
+    return `${text}\n\n## Sources\n${lines.join('\n')}`;
   },
 
   /**
@@ -396,13 +656,13 @@ const ChatGPTExtractor = {
 // Message listener for popup communication
 browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'extractConversation') {
-    try {
-      const data = ChatGPTExtractor.extract();
-      sendResponse({ success: true, data });
-    } catch (error) {
-      console.error('ChatGPT Extraction error:', error);
-      sendResponse({ success: false, error: error.message });
-    }
+    ChatGPTExtractor.extract()
+      .then(data => sendResponse({ success: true, data }))
+      .catch(error => {
+        console.error('ChatGPT Extraction error:', error);
+        sendResponse({ success: false, error: error.message });
+      });
+    return true;
   }
   return true;
 });

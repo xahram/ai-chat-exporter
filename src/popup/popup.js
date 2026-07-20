@@ -14,6 +14,7 @@ const DEFAULT_SETTINGS = {
   geminiHeaderColor: '#A87FFF',
   contentFontSize: 10,
   headerFontSize: 11,
+  boxStyle: 'filled', // 'filled' (colored fill) or 'outline' (white fill + border, print-friendly)
 };
 
 const PopupController = {
@@ -73,6 +74,7 @@ const PopupController = {
     document.getElementById('geminiHeaderColorPreview').style.background = this.settings.geminiHeaderColor;
     document.getElementById('contentFontSize').value = this.settings.contentFontSize;
     document.getElementById('headerFontSize').value = this.settings.headerFontSize;
+    document.getElementById('boxStyle').value = this.settings.boxStyle;
   },
 
   /**
@@ -89,6 +91,7 @@ const PopupController = {
     this.settings.geminiHeaderColor = document.getElementById('geminiHeaderColor').value;
     this.settings.contentFontSize = parseInt(document.getElementById('contentFontSize').value) || 10;
     this.settings.headerFontSize = parseInt(document.getElementById('headerFontSize').value) || 11;
+    this.settings.boxStyle = document.getElementById('boxStyle').value === 'outline' ? 'outline' : 'filled';
     this.saveSettings();
   },
 
@@ -162,8 +165,8 @@ const PopupController = {
       });
     });
 
-    // Auto-save on any other input change
-    const settingInputs = document.querySelectorAll('#settingsPanel input:not(.color-hex)');
+    // Auto-save on any other input/select change
+    const settingInputs = document.querySelectorAll('#settingsPanel input:not(.color-hex), #settingsPanel select');
     settingInputs.forEach(input => {
       input.addEventListener('change', () => this.readSettingsFromUI());
     });
@@ -176,7 +179,7 @@ const PopupController = {
    */
   async handleExport() {
     try {
-      this.showStatus('Extracting conversation...', 'info');
+      this.showStatus('Loading full conversation (scrolling)...', 'info');
 
       const tab = await this.getActiveTab();
 
@@ -391,13 +394,29 @@ const PopupController = {
    * @returns {string}
    */
   generateFilename(title) {
-    const safeTitle = title
-      .replace(/[^a-z0-9]/gi, '_')
-      .toLowerCase()
-      .substring(0, 50);
-    const date = new Date().toISOString().split('T')[0];
+    // Users asked for the chat TITLE as the filename (no export date — they're
+    // archiving months of old chats and today's date isn't useful). We capture
+    // the page/tab title in the extractors; here we just make it filesystem-safe
+    // while KEEPING word boundaries (spaces -> underscores, not deleted).
     const platform = (this.currentPlatform || 'chat').toLowerCase();
-    return `${platform}_chat_${safeTitle}_${date}.pdf`;
+
+    let safeTitle = (title || '')
+      .replace(/[\r\n\t]+/g, ' ')            // newlines/tabs -> space
+      .replace(/[<>:"/\\|?*]/g, ' ')           // invalid filename chars -> space
+      .replace(/[\u0000-\u001F]/g, '')         // strip control chars
+      .replace(/[^\p{L}\p{N} _.-]/gu, ' ')     // keep letters/numbers/space/_-. only
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/ /g, '_')                      // spaces -> underscores (keep words)
+      .replace(/_{2,}/g, '_')
+      .replace(/^[_.]+|[_.]+$/g, '')           // no leading/trailing dots/underscores
+      .substring(0, 80)
+      .replace(/[_.]+$/, '');
+
+    if (!safeTitle) {
+      return `${platform}_conversation.pdf`;
+    }
+    return `${platform}_${safeTitle}.pdf`;
   },
 
   /**
